@@ -1,6 +1,7 @@
 'use strict';
 
 const { v4: uuidv4 } = require('uuid');
+const { setTimeout: wait } = require('node:timers/promises');
 const config = require('./config');
 const Logger = require('./Logger');
 const log = new Logger('Room');
@@ -83,6 +84,7 @@ module.exports = class Room {
         this.bannedPeers = new Map(); // uuid -> timestamp, with TTL-based expiration
         this.webRtcTransport = config.mediasoup.webRtcTransport;
         this.router = null;
+        this.interruptedTransports = new Map();
         this.routerSettings = config.mediasoup.router;
         this.routerReady = this.createTheRouter();
 
@@ -281,6 +283,10 @@ module.exports = class Room {
             mediaCodecs,
         });
 
+        if (this.closed) {
+            router.close();
+            return;
+        }
         this.router = router;
         const observerPromises = [];
         if (this.audioLevelObserverEnabled) {
@@ -301,8 +307,8 @@ module.exports = class Room {
         }
         await Promise.all(observerPromises);
 
-        this.router.observer.on('close', () => {
-            log.debug('---------------> Router is now closed as the last peer has left the room', {
+        router.observer.on('close', () => {
+            log.debug('Router closed', {
                 room: this.id,
             });
         });
@@ -313,6 +319,38 @@ module.exports = class Room {
     async ready() {
         await this.routerReady;
         return this;
+    }
+
+    // mediasoup closes the old transports before reporting the worker's death.
+    // Keep membership, moderation, polls and documents while only media is rebuilt.
+    recoverMedia(replacement) {
+        this.note('error', 'moteur audio et vidéo arrêté, reprise en cours');
+        this.routerReady = replacement.then(async (worker) => {
+            if (!worker || this.closed) return;
+            this.worker = worker;
+            this.webRtcServer = worker.appData.webRtcServer;
+            this.videoTextAnnotations.clear();
+            this.videoDrawingAnnotations.clear();
+            this.videoDrawingPermissions.clear();
+            let delay = 250;
+            while (!this.closed && !worker.closed && this.worker === worker) {
+                try {
+                    await this.createTheRouter();
+                    break;
+                } catch (error) {
+                    log.warn('Retrying room router creation', { room_id: this.id, error: error.message });
+                    await wait(delay);
+                    delay = Math.min(delay * 2, 10000);
+                }
+            }
+            if (this.closed || worker.closed || this.worker !== worker) return;
+            this.note('info', 'moteur audio et vidéo rétabli');
+            for (const [transport_id, peerId] of this.interruptedTransports) {
+                this.sendTo(peerId, 'transportClosed', { transport_id, workerRestarted: true });
+            }
+            this.interruptedTransports.clear();
+        });
+        return this.routerReady;
     }
 
     getRtpCapabilities() {
@@ -327,6 +365,7 @@ module.exports = class Room {
     }
 
     async close() {
+        this.closed = true;
         this.closeAudioLevelObserver();
         this.closeActiveSpeakerObserver();
         this.closeRouter();
@@ -639,7 +678,7 @@ module.exports = class Room {
         this.videoDrawingPermissions.delete(producerId);
     }
 
-    removePeer(socket_id) {
+    removePeer(socket_id, { keepOpen = false } = {}) {
         this.sharers.delete(socket_id);
         if (!this.peers.has(socket_id)) return;
 
@@ -654,7 +693,7 @@ module.exports = class Room {
 
         this.delPeer(peer);
 
-        if (this.getPeersCount() === 0) {
+        if (!keepOpen && this.getPeersCount() === 0) {
             this.close();
         }
     }
@@ -695,7 +734,10 @@ module.exports = class Room {
     }
 
     async createWebRtcTransport(socket_id) {
-        if (!this.peers.has(socket_id)) {
+        await this.ready();
+        const peer = this.getPeer(socket_id);
+        const router = this.router;
+        if (!peer) {
             throw new Error(`Peer with socket ID ${socket_id} not found in the room`);
         }
 
@@ -705,7 +747,7 @@ module.exports = class Room {
 
         let transport;
         try {
-            transport = await this.router.createWebRtcTransport(webRtcTransportOptions);
+            transport = await router.createWebRtcTransport(webRtcTransportOptions);
             if (!transport) {
                 throw new Error('Failed to create WebRTC Transport');
             }
@@ -741,16 +783,15 @@ module.exports = class Room {
             }
         }
 
-        const peer = this.getPeer(socket_id);
-
-        if (!peer) {
+        if (peer !== this.getPeer(socket_id) || router !== this.router || transport.closed || router.closed) {
             if (!transport.closed) transport.close();
-            throw new Error(`Peer with socket ID ${socket_id} left before transport could be added`);
+            throw new Error('Peer or router changed while creating transport');
         }
 
         try {
             peer.addTransport(transport);
         } catch (error) {
+            transport.close();
             log.error('Failed to add peer transport', error);
             throw new Error(`Failed to add peer transport ${id}`);
         }
@@ -780,7 +821,11 @@ module.exports = class Room {
                 iceDisconnectTimeout = null;
             }
             peer.delTransport(transport.id);
-            this.send(socket_id, 'transportClosed', { transport_id: transport.id });
+            if (this.worker?.died) {
+                this.interruptedTransports.set(transport.id, socket_id);
+            } else {
+                this.send(socket_id, 'transportClosed', { transport_id: transport.id });
+            }
             transport.removeAllListeners();
             transport.observer.removeAllListeners();
             log.debug('Transport closed', {
@@ -1339,27 +1384,29 @@ module.exports = class Room {
     // ####################################################
 
     broadCast(socket_id, action, data) {
-        for (let otherID of Array.from(this.peers.keys()).filter((id) => id !== socket_id)) {
-            this.send(otherID, action, data);
-        }
+        this.send(
+            [...this.peers.keys()].filter((id) => id !== socket_id),
+            action,
+            data
+        );
     }
 
     sendTo(socket_id, action, data) {
-        for (let peer_id of Array.from(this.peers.keys()).filter((id) => id === socket_id)) {
-            this.send(peer_id, action, data);
-        }
+        if (this.peers.has(socket_id)) this.send(socket_id, action, data);
     }
 
     sendToAll(action, data) {
-        for (let peer_id of Array.from(this.peers.keys())) {
-            this.send(peer_id, action, data);
-        }
+        this.send([...this.peers.keys()], action, data);
     }
 
-    send(socket_id, action, data) {
+    send(recipients, action, data) {
+        // Encode once and keep one recovery packet for the exact set of recipients, including
+        // temporarily disconnected peers. Socket.IO treats an empty list as the whole server!
+        if (Array.isArray(recipients) && recipients.length === 0) return;
+        const target = this.io.to(recipients);
         // TLLM*meet: what is only worth something right now is not kept for someone whose connection
         // is cut (see Resume.js), and is dropped rather than queued when their line is saturated
-        if (VOLATILE_EVENTS.has(action)) return this.io.to(socket_id).volatile.emit(action, data);
-        this.io.to(socket_id).emit(action, data);
+        if (VOLATILE_EVENTS.has(action)) return target.volatile.emit(action, data);
+        target.emit(action, data);
     }
 };

@@ -516,40 +516,20 @@ class RoomClient {
             this.eventListeners.set(evt, []);
         });
 
-        this.socket.request = function request(type, data = {}, timeout = 20000) {
-            return new Promise((resolve, reject) => {
-                let settled = false;
-                let timer = null;
-                const finish = (fn, arg) => {
-                    if (settled) return;
-                    settled = true;
-                    if (timer) clearTimeout(timer);
-                    fn(arg);
-                };
-                if (timeout && timeout > 0) {
-                    timer = setTimeout(() => {
-                        finish(reject, new Error(`Request '${type}' timed out after ${timeout}ms`));
-                    }, timeout);
-                }
-                socket.emit(type, data, (response) => {
-                    if (response && response.error) {
-                        if (response.code || typeof response.error === 'object') {
-                            const error = new Error(
-                                typeof response.error === 'string'
-                                    ? response.error
-                                    : response.error.message || 'Request failed'
-                            );
-                            error.code = response.code || response.error.code;
-                            error.retryable = response.retryable ?? response.error.retryable;
-                            finish(reject, error);
-                        } else {
-                            finish(reject, response.error);
-                        }
-                    } else {
-                        finish(resolve, response);
-                    }
-                });
-            });
+        this.socket.request = async function request(type, data = {}, timeout = 20000) {
+            // Let Socket.IO remove the acknowledgement and any buffered packet on timeout.
+            // In-flight requests also fail immediately when this connection drops.
+            const channel = timeout > 0 ? socket.timeout(timeout) : socket;
+            const response = await channel.emitWithAck(type, data);
+            if (!response?.error) return response;
+            if (!response.code && typeof response.error === 'string') throw response.error;
+
+            const error = new Error(
+                typeof response.error === 'string' ? response.error : response.error.message || 'Request failed'
+            );
+            error.code = response.code || response.error.code;
+            error.retryable = response.retryable ?? response.error.retryable;
+            throw error;
         };
 
         this.socket.requestWithRetry = async function requestWithRetry(
@@ -1199,12 +1179,25 @@ class RoomClient {
                 return false;
             }
 
-            console.info(`🚀 ${type} Restarting transport ICE`, iceParameters);
-
             await transport.restartIce({ iceParameters });
-
-            console.info(`✅ Successfully restarted ${type} ICE`);
-            return true;
+            // restartIce only installs the new credentials. Check that the media path
+            // actually comes back. An unused receive transport stays "new" until needed.
+            if (transport.closed) return false;
+            if (['new', 'connected'].includes(transport.connectionState)) return true;
+            return await new Promise((resolve) => {
+                const finish = () => {
+                    clearTimeout(timer);
+                    transport.off('connectionstatechange', onState);
+                    transport.observer.off('close', finish);
+                    resolve(!transport.closed && transport.connectionState === 'connected');
+                };
+                const onState = (state) => {
+                    if (state === 'connected') finish();
+                };
+                const timer = setTimeout(finish, 4000);
+                transport.on('connectionstatechange', onState);
+                transport.observer.once('close', finish);
+            });
         } catch (error) {
             console.error(`🔥 ${type} Restart ICE error`, {
                 id: transport?.id,
@@ -1238,17 +1231,20 @@ class RoomClient {
                 await this.whenSocketConnected();
                 // The socket has just come back: is our place kept? (see resumeAfterCut)
                 if (this.resuming) await this.resuming;
-                if (transport.closed) return false;
+                if (transport.closed || isExiting || this.rejoining) return false;
+                if (attempt > 1 && transport.connectionState === 'connected') return true;
 
+                const cut = this.cutNumber;
                 const reconnected = await this.restartTransportIce(transport, transportType, reason);
-
+                if (transport.closed || isExiting || this.rejoining) return false;
+                if (!this.socket.connected || cut !== this.cutNumber) {
+                    attempt--;
+                    continue;
+                }
                 if (reconnected) {
                     console.info(`✅ ${transportType} reconnected successfully on attempt ${attempt}.`);
                     return true;
                 }
-
-                // A cut signalling is not a failed attempt
-                if (!this.socket.connected) attempt--;
 
                 if (attempt < maxRetries) {
                     console.warn(
@@ -1260,7 +1256,7 @@ class RoomClient {
             }
 
             console.error(`❌ ${transportType} failed to reconnect after ${maxRetries} attempts: joining again.`);
-            if (!transport.closed && transport.connectionState !== 'connected' && !isExiting) this.refreshBrowser();
+            if (!transport.closed && transport.connectionState !== 'connected') this.rejoinAfterCut();
             return false;
         })();
 
@@ -1363,7 +1359,11 @@ class RoomClient {
     handleSocketConnect = () => {
         console.log('SocketOn Connected to signaling server!', { recovered: this.socket.recovered });
         // TLLM*meet: back after a cut. Is our place kept, or do we join again?
-        if (this.cutAt) this.resuming = this.resumeAfterCut().finally(() => (this.resuming = null));
+        if (!this.cutAt) return;
+        const pending = this.resumeAfterCut().finally(() => {
+            if (this.resuming === pending) this.resuming = null;
+        });
+        this.resuming = pending;
     };
 
     handleSocketDisconnect = (reason) => {
@@ -1396,12 +1396,33 @@ class RoomClient {
         this.removeConsumer(consumer_id, consumer_kind);
     };
 
-    handleTransportClosed = ({ transport_id }) => {
+    handleTransportClosed = ({ transport_id, workerRestarted }) => {
         const transport = [this.producerTransport, this.consumerTransport].find(
             (candidate) => candidate?.id === transport_id
         );
         if (transport && !transport.closed) {
             console.warn('SocketOn Closing transport', { transport_id });
+            if (workerRestarted && !isExiting && !this._forcedExitPending) {
+                // Both transports close together. Ignore the twin, but handle a failure of a
+                // newly created transport even if the previous recovery is still finishing.
+                if (this.rebuildingMedia) {
+                    this.rebuildingMedia.then(() => {
+                        if (!transport.closed) this.handleTransportClosed({ transport_id, workerRestarted });
+                    });
+                    return;
+                }
+                this.rebuildingMedia = this.rebuildMedia()
+                    .catch(async (error) => {
+                        console.warn('Could not rebuild media', error);
+                        await this.whenSocketConnected();
+                        if (!isExiting && !this._forcedExitPending) this.rejoinAfterCut();
+                    })
+                    .finally(() => {
+                        this.mediaToRestore = null;
+                        this.rebuildingMedia = null;
+                    });
+                return;
+            }
             // TLLM*meet: the server gave up on this media connection (no network for too long, or
             // our place was not kept). Closing it switches camera and microphone off: remember how
             // they were, and join again by ourselves rather than stay in a meeting without sound
@@ -1415,6 +1436,53 @@ class RoomClient {
             }
         }
     };
+
+    // The replacement router uses the same codecs. Keep the socket and the whole meeting
+    // (roles, lobby admission, notes, polls, etc.), and replace only the two media transports.
+    async rebuildMedia() {
+        await this.whenSocketConnected();
+        if (this.resuming) await this.resuming;
+        if (isExiting || this._forcedExitPending || this.rejoining) return;
+        const active = (type) => {
+            const producer = this.producers.get(this.producerLabel.get(type));
+            return producer && !producer.closed && !producer.paused && producer.track?.readyState === 'live';
+        };
+        const restore = (this.mediaToRestore = new Set());
+        if (this.peer_info.peer_audio && active(mediaType.audio) && !isPushToTalkActive) restore.add(mediaType.audio);
+        if (this.peer_info.peer_video && active(mediaType.video) && !isVideoPrivacyActive) restore.add(mediaType.video);
+        const sharing = active(mediaType.screen);
+        if (this.hasActiveRecorder()) {
+            this.saveRecording('Media worker restarted');
+            this.userLog('warning', 'Enregistrement interrompu. Relancez-le pour enregistrer la suite.');
+        }
+        if (isPushToTalkActive) {
+            isPushToTalkActive = isPushToTalkPressed = false;
+            switchPushToTalk.checked = false;
+            const menuSwitch = this.getId('deviceMenuPushToTalk');
+            if (menuSwitch) menuSwitch.checked = false;
+            updatePushToTalkUi(false);
+            this.userLog('warning', 'Micro coupé. Réactivez « Appuyer pour parler » pour continuer.');
+        }
+        this.consumerTransport?.close();
+        this.producerTransport?.close();
+        this.consumerTransport = null;
+        this.producerTransport = null;
+
+        await this.initTransports(this.device);
+        if (isExiting || this._forcedExitPending || this.rejoining) return;
+        this.socket.emit('getProducers');
+        await this.initChatDataProducer();
+        this.socket.emit('getDataProducers');
+        for (const type of restore) {
+            if (isExiting || this._forcedExitPending || this.rejoining) return;
+            const audio = type === mediaType.audio;
+            if (audio ? this._moderator.audio_cant_unmute || isPushToTalkActive : this._moderator.video_cant_unhide)
+                continue;
+            const device = audio ? microphoneSelect.value : videoSelect.value;
+            await this.produce(type, device, false, false, restore);
+        }
+        if (sharing) this.userLog('warning', 'Le partage d’écran a été interrompu. Relancez-le pour continuer.');
+    }
 
     handleSetVideoOff = (data) => {
         if (!isBroadcastingEnabled || (isBroadcastingEnabled && data.peer_presenter)) {
@@ -1962,6 +2030,7 @@ class RoomClient {
         if (isExiting || reason === 'io client disconnect') return;
 
         this.cutAt = this.cutAt || Date.now();
+        this.cutNumber = (this.cutNumber || 0) + 1;
         // Camera and microphone as they are now, should we have to join again from a fresh page
         this.peerInfoAtCut = this.peerInfoAtCut || { ...this.peer_info };
         this.serverAwayShown = false;
@@ -1978,6 +2047,7 @@ class RoomClient {
 
     // The socket is connected again after a cut
     async resumeAfterCut() {
+        const cut = this.cutNumber;
         let kept = false;
         if (this.socket.recovered) {
             try {
@@ -1988,6 +2058,8 @@ class RoomClient {
             }
         }
 
+        // The socket may have dropped and recovered again before the previous answer arrived.
+        if (cut !== this.cutNumber || !this.socket.connected || isExiting || this.rejoining) return;
         if (!kept) return this.rejoinAfterCut();
 
         console.info('✅ Back in the meeting without reloading', { awayMs: Date.now() - this.cutAt });
@@ -1998,7 +2070,21 @@ class RoomClient {
 
         // The network may have changed (Wi-Fi to 4G): the media connections are relaunched on the
         // new path, without waiting for the browser to notice by itself
+        if (this.rebuildingMedia) return;
         this.restartIce('resume');
+        // A mute/unmute sent just before or during a cut may never have reached the server.
+        // Reassert the local producer state without opening the microphone or changing the UI.
+        const mic = this.producers.get(this.producerLabel.get(mediaType.audio));
+        if (mic && !mic.closed) {
+            this.socket
+                .request(mic.paused ? 'pauseProducer' : 'resumeProducer', {
+                    producer_id: mic.id,
+                    type: mediaType.audio,
+                })
+                .catch((error) => console.warn('Could not sync microphone state', error));
+        }
+        if (this.consumerTransport) this.reconcileConsumers();
+        window.tllmRoom?.network?.sync?.();
     }
 
     // Our place was not kept (too long away, server restarted): join again from a fresh page
@@ -2335,7 +2421,7 @@ class RoomClient {
     // PRODUCER
     // ####################################################
 
-    async produce(type, deviceId = null, swapCamera = false, init = false) {
+    async produce(type, deviceId = null, swapCamera = false, init = false, restore = null) {
         let mediaConstraints = {};
         let elem;
         let stream;
@@ -2351,14 +2437,14 @@ class RoomClient {
                 if (!BUTTONS.main.startAudioButton) return;
                 this.isAudioAllowed = true;
                 mediaConstraints = this.getAudioConstraints(deviceId);
-                this.peer_info.peer_audio = true;
+                if (!restore) this.peer_info.peer_audio = true;
                 audio = true;
                 break;
             case mediaType.video:
                 if (!BUTTONS.main.startVideoButton) return;
                 this.isVideoAllowed = true;
                 mediaConstraints = swapCamera ? this.getCameraConstraints() : this.getVideoConstraints(deviceId);
-                this.peer_info.peer_video = true;
+                if (!restore) this.peer_info.peer_video = true;
                 video = true;
                 break;
             case mediaType.screen:
@@ -2534,20 +2620,28 @@ class RoomClient {
                 params: params,
             });
 
+            // A moderator or the user may have muted or hidden us during device acquisition.
+            const cancelled = () => restore && (!restore.has(type) || isExiting || this._forcedExitPending);
+            if (cancelled()) {
+                stream.getTracks().forEach((t) => t.stop());
+                return;
+            }
             const producer = await this.producerTransport.produce(params);
 
             if (!producer) {
                 throw new Error('Producer not found!');
             }
-            if (audio && audioRequest !== this.microphoneRequest) {
+            if (cancelled() || (audio && audioRequest !== this.microphoneRequest)) {
                 producer.close();
-                microphoneStream.getAudioTracks().forEach((track) => track.stop());
+                microphoneStream?.getAudioTracks().forEach((track) => track.stop());
+                this.socket.emit('producerClosed', { producer_id: producer.id, type, status: false });
                 return;
             }
 
             console.log('PRODUCER MEDIA TYPE ----> ' + type);
             console.log('PRODUCER', producer);
 
+            restore?.delete(type);
             this.producers.set(producer.id, producer);
             this.producerLabel.set(type, producer.id);
 
@@ -3708,6 +3802,8 @@ class RoomClient {
     }
 
     async pauseProducer(type) {
+        this.mediaToRestore?.delete(type);
+        if (this.peerInfoAtCut && type === mediaType.audio) this.peerInfoAtCut.peer_audio = false;
         if (!this.producerLabel.has(type)) {
             return console.warn('There is no producer for this type ' + type);
         }
@@ -3771,6 +3867,14 @@ class RoomClient {
     }
 
     closeProducer(type, event = 'Close Producer') {
+        if (event !== 'transportclose') {
+            this.mediaToRestore?.delete(type);
+            if (this.peerInfoAtCut) {
+                if (type === mediaType.audio) this.peerInfoAtCut.peer_audio = false;
+                if (type === mediaType.video) this.peerInfoAtCut.peer_video = false;
+                if (type === mediaType.screen) this.peerInfoAtCut.peer_screen = false;
+            }
+        }
         if (type === mediaType.audio) {
             this.microphoneRequest++;
             this.disableRNNoiseSuppression();
@@ -4889,6 +4993,7 @@ class RoomClient {
         const clean = () => {
             this._isConnected = false;
             this.stopConsumerReconcile();
+            window.tllmRoom?.network?.stop?.();
             this.stopNetworkMonitor(true);
             if (this.consumerTransport) this.consumerTransport.close();
             if (this.producerTransport) this.producerTransport.close();
@@ -12296,6 +12401,11 @@ class RoomClient {
                     break;
                 case 'mute':
                     if (peerActionAllowed) {
+                        if (this.mediaToRestore?.delete(mediaType.audio)) {
+                            this.microphoneRequest++;
+                            this.disableRNNoiseSuppression();
+                            this.setIsAudio(this.peer_id, false);
+                        }
                         if (this.producerExist(mediaType.audio)) {
                             await this.pauseProducer(mediaType.audio);
                             this.updatePeerInfo(this.peer_name, this.peer_id, 'audio', false);

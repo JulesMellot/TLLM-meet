@@ -155,7 +155,14 @@ Node et la mémoire selon le nombre de personnes. La mémoire d'une visio est ce
 que sans aucune visio. Les données échangées sont exactes. L'historique est gardé dans `DATA_DIR/usage.jsonl`
 (les 2 000 dernières visios).
 
-`/healthz` répond `{"ok":true}` quand le serveur et ses workers tournent : c'est le contrôle de santé de Docker.
+`/healthz` répond `{"ok":true}` tant que le serveur et au moins un moteur audio et vidéo (worker mediasoup)
+sont disponibles. Docker reçoit une erreur 503 si tous les moteurs sont indisponibles.
+
+Si un moteur s'arrête, le serveur le remplace. Les salles des autres moteurs continuent de fonctionner.
+Dans les salles touchées, le son et l'image s'interrompent pendant la reprise. La page reste ouverte et
+les participants gardent leurs rôles, les notes et les sondages. Les micros coupés restent coupés.
+Le partage d'écran et le mode « Appuyer pour parler » doivent être relancés. Si un enregistrement local
+était en cours, le navigateur lance sa sauvegarde. Il faut démarrer un nouvel enregistrement pour la suite.
 
 ## Ce que l'animateur montre, tout le monde le voit
 
@@ -266,6 +273,16 @@ et demande le compte admin.
 
 En local, le serveur utilise le certificat de test de `app/ssl` ; le navigateur demande de l'accepter.
 
+### Vérifier la reprise d'une visio
+
+Avec Chromium installé par `npx playwright install chromium`, `npm run test:browser` simule deux coupures
+rapprochées puis arrête un moteur du serveur de test. Le test vérifie que le navigateur reçoit à nouveau
+des paquets audio et décode de nouvelles images sans changer de session.
+
+`node tests/bench/room-broadcast.js` ouvre 30 connexions Socket.IO locales et diffuse 1 000 événements
+à tous. Il vérifie les 30 000 livraisons dans l'ordre et compte les entrées conservées pour les reconnexions.
+Cette mesure porte uniquement sur la signalisation. Elle ne mesure ni les flux vidéo ni le taux de panne en production.
+
 ## Personnalisation
 
 - `UI_STYLE` : `sobre` (graphite, accent bleu) ou `papier` (tons chauds, accent vert).
@@ -287,6 +304,7 @@ Le code propre au fork est rangé dans des fichiers séparés, pour limiter les 
 | `app/src/AdminAuth.js`                                                     | session admin ou modérateur, noms de visio                       |
 | `app/src/Moderators.js`, `public/js/TllmInvitation.js`                     | comptes modérateurs, liens d'invitation                          |
 | `app/src/ClientIp.js`                                                      | IP du client derrière les proxys                                 |
+| `app/src/MediaWorkers.js`                                                  | répartition des salles et remplacement des moteurs en panne      |
 | `public/js/TllmRoom.js`, `public/css/tllm-room.css`                        | écran de la visio (barre, panneau, discussion, sondages)         |
 | `public/js/TllmJoin.js`                                                    | écran avant d'entrer, autorisations caméra et micro              |
 | `app/src/Collab.js`, `public/js/TllmCollab.js`                             | contenu partagé gardé par le serveur (Yjs)                       |

@@ -7,6 +7,7 @@ const { Server } = require('socket.io');
 const { io: connect } = require('socket.io-client');
 
 const { Resume, takeOverLiveSessions } = require('../app/src/Resume');
+const Room = require('../app/src/Room');
 
 describe('test-Resume', () => {
     describe('a place kept during a network cut', () => {
@@ -119,6 +120,46 @@ describe('test-Resume', () => {
 
         const once = (emitter, event) => new Promise((resolve) => emitter.once(event, resolve));
         const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+        it('shares one replay entry across recipients, without leaking a broadcast outside the room', async () => {
+            const clients = Array.from({ length: 4 }, () =>
+                connect(url, { transports: ['websocket'], reconnection: false })
+            );
+            try {
+                await Promise.all(clients.map((client) => once(client, 'connect')));
+                const [sender, live, away] = clients;
+                const room = Object.create(Room.prototype);
+                room.io = io;
+                room.peers = new Map([[sender.id, {}]]);
+                const received = clients.map(() => []);
+                clients.forEach((client, i) => client.on('news', (message) => received[i].push(message)));
+                room.broadCast(sender.id, 'news', 'no recipients');
+                room.peers.set(live.id, {});
+                room.peers.set(away.id, {});
+                const ready = once(away, 'beat');
+                room.sendToAll('beat', 0);
+                await ready;
+                const id = away.id;
+                const lost = once(io.sockets.sockets.get(id), 'disconnect');
+                away.io.engine.close();
+                await lost;
+                const before = io.sockets.adapter.packets.length;
+                room.broadCast(sender.id, 'news', 'everyone else');
+                room.sendToAll('audioVolume', 1);
+                (io.sockets.adapter.packets.length - before).should.equal(1);
+                room.sendTo(live.id, 'news', 'private');
+                const back = once(away, 'connect');
+                away.connect();
+                await back;
+                away.id.should.equal(id);
+                const done = clients.map((client) => once(client, 'done'));
+                io.emit('done');
+                await Promise.all(done);
+                received.should.eql([[], ['everyone else', 'private'], ['everyone else'], []]);
+            } finally {
+                clients.forEach((client) => client.disconnect());
+            }
+        });
 
         it('gives back the same id and the missed events after a cut', async () => {
             const client = connect(url, { transports: ['websocket'], reconnectionDelay: 50 });

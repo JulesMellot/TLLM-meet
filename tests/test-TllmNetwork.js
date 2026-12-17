@@ -169,6 +169,38 @@ describe('test-TllmNetwork', () => {
         sent[3][1].should.eql([{ id: 'voice', layer: 2 }]);
     });
 
+    it('retries only the consumer the server could not restore', async () => {
+        const { rc, view, sent } = makePage({ small: 180, large: 600, hidden: 0 });
+        rc.socket.request = async (_, list) => {
+            sent.push(list);
+            return { failed: sent.length === 1 ? ['large'] : [] };
+        };
+        const network = start(rc, { view });
+        await network.sync();
+        await network.sync();
+        await network.sync();
+        sent.length.should.equal(2);
+        sent[1].should.eql([{ id: 'large', layer: 2 }]);
+    });
+
+    it('restores a voice even when the acknowledgement of muting it was lost', async () => {
+        const { rc, view, sent } = makePage({});
+        rc.consumers = new Map([['voice', { kind: 'audio' }]]);
+        rc.masterOutputVolume = 0;
+        let loseAck;
+        rc.socket.request = async (_, list) => {
+            sent.push(list);
+            if (sent.length === 1) return new Promise((_, reject) => (loseAck = reject));
+        };
+        const network = start(rc, { view });
+        const first = network.sync();
+        rc.masterOutputVolume = 1;
+        await network.sync();
+        loseAck(new Error('disconnected'));
+        await first;
+        sent.should.eql([[{ id: 'voice', layer: OFF }], [{ id: 'voice', layer: 2 }]]);
+    });
+
     it('asks again when the server did not answer', async () => {
         const { rc, view, sent } = makePage({ small: 180, large: 600, hidden: 0 });
         let fail = true;

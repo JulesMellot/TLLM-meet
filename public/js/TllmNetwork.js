@@ -46,6 +46,8 @@
         const doc = view.document;
         const told = new Map(); // consumer id -> layer the server knows
         let busy = false;
+        let pending = false;
+        let stopped = false;
 
         // Everything is wanted whole while it is recorded, shown in a picture-in-picture window
         // or on a projector (presentation mode, TllmProjection.js)
@@ -84,25 +86,42 @@
         }
 
         async function sync() {
-            if (busy || !rc.socket?.connected || !rc._isConnected) return;
+            if (stopped || !rc.socket?.connected || !rc._isConnected) return;
+            if (busy) {
+                pending = true;
+                return;
+            }
             const wanted = needs();
             for (const id of [...told.keys()]) if (!wanted.has(id)) told.delete(id);
             const list = changes(wanted, told);
             if (!list.length) return;
             busy = true;
+            // Until acknowledged the server may be in either state. Even a return to the
+            // previous volume/visibility needs to be sent again if this response is lost.
+            for (const { id } of list) told.set(id, null);
             try {
-                await rc.socket.request('consumerNeeds', list, 5000);
-                for (const { id, layer } of list) told.set(id, layer);
+                const result = await rc.socket.request('consumerNeeds', list, 5000);
+                const failed = new Set(result?.failed);
+                for (const { id, layer } of list) if (!failed.has(id)) told.set(id, layer);
             } catch (error) {
                 console.warn('consumerNeeds not applied, tried again', error);
             } finally {
                 busy = false;
+                if (pending) {
+                    pending = false;
+                    void sync();
+                }
             }
         }
 
         const timer = view.setInterval(sync, everyMs);
         doc.addEventListener('visibilitychange', sync);
-        return { sync, told, stop: () => view.clearInterval(timer) };
+        function stop() {
+            stopped = true;
+            view.clearInterval(timer);
+            doc.removeEventListener('visibilitychange', sync);
+        }
+        return { sync, told, stop };
     }
 
     const api = { OFF, layerFor, changes, start };

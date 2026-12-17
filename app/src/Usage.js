@@ -255,8 +255,10 @@ class Usage {
 
         // CPU of each worker since the last sample, shared between its rooms by their traffic
         // (by their number of people when nothing flowed)
+        const previousWorkers = this.prev.workers;
+        this.prev.workers = new Map();
         for (const w of workers) {
-            const before = this.prev.workers.get(w.pid);
+            const before = previousWorkers.get(w.pid);
             this.prev.workers.set(w.pid, w.cpuMs);
             if (before === undefined) continue;
             const spent = Math.max(0, w.cpuMs - before);

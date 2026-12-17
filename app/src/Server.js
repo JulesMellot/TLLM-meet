@@ -76,6 +76,7 @@ const helmet = require('helmet');
 const config = require('./config');
 const checkXSS = require('./XSS');
 const Room = require('./Room');
+const MediaWorkers = require('./MediaWorkers');
 const Peer = require('./Peer');
 const { AdminAuth, makeRoomId } = require('./AdminAuth');
 const { ipFromRequest, ipFromSocket } = require('./ClientIp');
@@ -150,7 +151,7 @@ const server = httpolyglot.createServer(options, app);
 const reconnectGraceMs = Math.max(0, Number(process.env.RECONNECT_GRACE_SECONDS ?? 45) || 0) * 1000;
 // Every STATE_BEAT_MS each person gets one tiny event: the browser always holds a recent event
 // number, without which Socket.IO cannot say what was missed during a cut.
-const STATE_BEAT_MS = 20000;
+const STATE_BEAT_MS = 10000;
 
 const io = socketIo(server, {
     maxHttpBufferSize: 1e7,
@@ -304,6 +305,7 @@ const filesPath = [
 const htmlInjector = new HtmlInjector(filesPath, config.ui.brand);
 
 const roomList = new Map(); // All Rooms
+const openingRooms = new Map(); // room id -> pending router creation
 
 // TLLM*meet: date polls, kept in DATA_DIR/rendez-vous.json (see DatePolls.js)
 const meetingTimeZone = (() => {
@@ -509,9 +511,40 @@ let announcedAddress = webRtcServerActive
     ? config.mediasoup.webRtcServerOptions.listenInfos[0].announcedAddress
     : config.mediasoup.webRtcTransport.listenInfos[0].announcedAddress;
 
-// All mediasoup workers
-const workers = [];
-let nextMediasoupWorkerIdx = 0;
+const workers = new MediaWorkers({
+    log,
+    async create(index) {
+        const { logLevel, logTags, disableLiburing } = config.mediasoup.worker;
+        const worker = await mediasoup.createWorker({ logLevel, logTags, disableLiburing: Boolean(disableLiburing) });
+        // mediasoup 3.29 removes these listeners on close(), but not on unexpected death.
+        worker.once('died', () => {
+            if (typeof worker.onSignal !== 'function') return;
+            process.off('SIGINT', worker.onSignal);
+            process.off('SIGTERM', worker.onSignal);
+        });
+        try {
+            if (webRtcServerActive) {
+                const options = structuredClone(config.mediasoup.webRtcServerOptions);
+                for (const info of options.listenInfos) {
+                    if (!info.portRange) info.port += index;
+                }
+                worker.appData.webRtcServer = await worker.createWebRtcServer(options);
+            }
+            return worker;
+        } catch (error) {
+            worker.close();
+            throw error;
+        }
+    },
+    onLoss(worker, replacement) {
+        for (const room of roomList.values()) {
+            if (room.worker !== worker) continue;
+            room.recoverMedia(replacement).catch((error) => {
+                log.error('Room media recovery failed', { room_id: room.id, error: error.message });
+            });
+        }
+    },
+});
 
 // Autodetect announcedAddress with multiple fallback services
 if (!announcedAddress && IP === '0.0.0.0') {
@@ -583,7 +616,7 @@ function startServer() {
     // TLLM*meet: health check (HEALTHCHECK in the Dockerfile, read by Coolify): the server answers and its
     // media workers run. Before the IP whitelist, so the check from inside the container always gets through.
     app.get('/healthz', (req, res) => {
-        const ok = workers.length > 0 && workers.every((w) => !w.closed && !w.died);
+        const ok = workers.available.length > 0;
         res.set('Cache-Control', 'no-store');
         return res.status(ok ? 200 : 503).json({ ok });
     });
@@ -1735,10 +1768,10 @@ function startServer() {
 
     (async () => {
         try {
-            await createWorkers();
+            await workers.start(config.mediasoup.numWorkers);
             usage.start(
                 () => roomList,
-                () => workers
+                () => workers.available
             );
             startServer();
         } catch (err) {
@@ -1746,66 +1779,6 @@ function startServer() {
             process.exit(1);
         }
     })();
-
-    async function createWorkers() {
-        const { numWorkers } = config.mediasoup;
-
-        const { logLevel, logTags, disableLiburing } = config.mediasoup.worker;
-
-        log.info('WORKERS:', numWorkers);
-
-        for (let i = 0; i < numWorkers; i++) {
-            //
-            const worker = await mediasoup.createWorker({
-                logLevel: logLevel,
-                logTags: logTags,
-                disableLiburing: Boolean(disableLiburing),
-            });
-
-            if (webRtcServerActive) {
-                const webRtcServerOptions = clone(config.mediasoup.webRtcServerOptions);
-                const portIncrement = i;
-
-                for (const listenInfo of webRtcServerOptions.listenInfos) {
-                    if (!listenInfo.portRange) {
-                        listenInfo.port += portIncrement;
-                    }
-                }
-
-                log.info('Create a WebRtcServer', {
-                    worker_pid: worker.pid,
-                    webRtcServerOptions: webRtcServerOptions,
-                });
-
-                const webRtcServer = await worker.createWebRtcServer(webRtcServerOptions);
-                worker.appData.webRtcServer = webRtcServer;
-            }
-
-            worker.on('died', () => {
-                log.error('Mediasoup worker died, exiting in 5 seconds...', worker.pid);
-                meetingLog.addAll('error', 'le moteur audio et vidéo s’est arrêté : le serveur redémarre');
-
-                setTimeout(() => process.exit(1), 5000);
-            });
-
-            workers.push(worker);
-
-            /*
-            setInterval(async () => {
-                const usage = await worker.getResourceUsage();
-                log.debug('mediasoup Worker resource usage', { worker_pid: worker.pid, usage: usage });
-                const dump = await worker.dump();
-                log.debug('mediasoup Worker dump', { worker_pid: worker.pid, dump: dump });
-            }, 120000);
-            */
-        }
-    }
-
-    async function getMediasoupWorker() {
-        const worker = workers[nextMediasoupWorkerIdx];
-        if (++nextMediasoupWorkerIdx === workers.length) nextMediasoupWorkerIdx = 0;
-        return worker;
-    }
 
     // ####################################################
     // SOCKET IO
@@ -1840,6 +1813,7 @@ function startServer() {
             if (back && roomList.get(back.state.room_id)?.getPeer(socket.id)) {
                 socket.room_id = back.state.room_id;
                 socket.roomUnlock = back.state.roomUnlock;
+                socket.emit('beat', 0);
                 const peer = roomList.get(socket.room_id).getPeer(socket.id);
                 droppedPeople.get(socket.room_id)?.delete(personKey(peer.peer_info));
                 meetingLog.add(
@@ -1913,6 +1887,13 @@ function startServer() {
                 return callback({ error: 'invalid room name' });
             }
 
+            // Two organisers can open the same meeting simultaneously. Wait for the first
+            // router before deciding if a new one is needed, including after a failed opening.
+            while (openingRooms.has(room_id)) {
+                await openingRooms.get(room_id).catch(() => {});
+                if (!socket.connected) return;
+            }
+
             // Joining an existing meeting is not a creation: not rate-limited, so a whole office
             // behind one public IP can join at the same time.
             if (roomList.has(room_id)) {
@@ -1935,19 +1916,27 @@ function startServer() {
                 return callback({ error: 'Room creation not authorized' });
             }
 
-            socket.room_id = room_id;
-
             try {
-                const worker = await getMediasoupWorker();
-                const room = await new Room(socket.room_id, worker, io).ready();
-                roomList.set(socket.room_id, room);
-                openMeeting(socket.room_id);
-                roomRegistry.opened(socket.room_id);
-                log.debug('Created room', { room_id: socket.room_id });
-                callback({ room_id: socket.room_id });
+                const worker = workers.next();
+                const opening = new Room(room_id, worker, io).ready();
+                openingRooms.set(room_id, opening);
+                const room = await opening;
+                if (!socket.connected || worker.closed || room.router?.closed) {
+                    room.close();
+                    if (!socket.connected) return;
+                    throw new Error('Media worker stopped during room creation');
+                }
+                socket.room_id = room_id;
+                roomList.set(room_id, room);
+                openMeeting(room_id);
+                roomRegistry.opened(room_id);
+                log.debug('Created room', { room_id });
+                callback({ room_id });
             } catch (error) {
-                log.error('Create room failed', { room_id: socket.room_id, error: error.message });
+                log.error('Create room failed', { room_id, error: error.message });
                 callback({ error: 'Failed to initialize room' });
+            } finally {
+                openingRooms.delete(room_id);
             }
         });
 
@@ -2033,10 +2022,12 @@ function startServer() {
             // Remove old peer with same socket.id before adding new one
             const existingPeer = room.getPeer(socket.id);
             if (existingPeer) {
-                room.removePeer(socket.id);
+                room.removePeer(socket.id, { keepOpen: true });
             }
 
             room.addPeer(new Peer(socket.id, data));
+            // A cut just after admission (including in the lobby) needs a replay offset too.
+            if (resume.enabled) socket.emit('beat', 0);
             if (twinIsMe && room.getPeer(twin.id)) {
                 // After addPeer: the room never gets empty in between, so it is not closed
                 if (!resume.expire(twin.id, 'rejoined')) io.sockets.sockets.get(twin.id)?.disconnect(true);
@@ -2112,7 +2103,7 @@ function startServer() {
             cb(roomJson);
         });
 
-        socket.on('getRouterRtpCapabilities', (_, callback) => {
+        socket.on('getRouterRtpCapabilities', async (_, callback) => {
             if (!roomExists(socket)) {
                 return callback({ error: 'Room not found' });
             }
@@ -2128,6 +2119,7 @@ function startServer() {
             log.debug('Request: getRouterRtpCapabilities', peerInfo);
 
             try {
+                await room.ready();
                 const rtpCapabilities = room.getRtpCapabilities();
                 callback(rtpCapabilities);
             } catch (err) {
@@ -2638,16 +2630,17 @@ function startServer() {
             if (!peer || isPeerInLobby(peer)) return done({ error: 'Peer not found' });
             if (!Array.isArray(list) || list.length > 300) return done({ error: 'Invalid list' });
 
-            let applied = 0;
+            const failed = [];
             for (const item of list) {
-                if (typeof item?.id !== 'string') continue;
+                if (typeof item?.id !== 'string') return done({ error: 'Invalid consumer id' });
                 try {
-                    if (await peer.setConsumerNeed(item.id, item.layer)) applied++;
+                    if (!(await peer.setConsumerNeed(item.id, item.layer))) failed.push(item.id);
                 } catch (error) {
+                    failed.push(item.id);
                     log.debug('consumerNeeds', { error: error.message });
                 }
             }
-            done({ applied });
+            done({ applied: list.length - failed.length, failed });
         });
 
         socket.on('getProducers', (data, callback) => {
@@ -4543,6 +4536,7 @@ function startServer() {
                 // promoted, is presenter; when they leave nobody inherits the role.
 
                 if (room.getPeersCount() === 0) {
+                    if (!room.closed) room.close(); // the creator disconnected before joining
                     roomList.delete(socket.room_id);
                     collab.release(socket.room_id);
                     roomRegistry.closed(socket.room_id);
@@ -4721,13 +4715,6 @@ function startServer() {
             }
         }
     });
-
-    function clone(value) {
-        if (value === undefined) return undefined;
-        if (Number.isNaN(value)) return NaN;
-        if (typeof structuredClone === 'function') return structuredClone(value);
-        return JSON.parse(JSON.stringify(value));
-    }
 
     // TLLM*meet: presenter check from the server-side peer, never from client-supplied names
     function isSocketPresenter(socket, room) {
@@ -4913,14 +4900,7 @@ async function gracefulShutdown(signal) {
         io.close();
 
         // 5. Close all mediasoup workers
-        log.debug(`Closing ${workers.length} mediasoup workers...`);
-        for (const worker of workers) {
-            try {
-                worker.close();
-            } catch (err) {
-                log.error('Error closing mediasoup worker:', err.message);
-            }
-        }
+        workers.close();
 
         // 6. Cleanup HTML injector
         log.debug('Cleaning up HTML injector...');

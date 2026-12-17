@@ -243,6 +243,29 @@ describe('Only the admin can create a meeting (integration)', function () {
         let bobSocket;
         let bobInfo;
 
+        it('opens one meeting for simultaneous requests and can retry the first join', async () => {
+            const cookie = await login(ADMIN);
+            const roomId = ROOM + '-parallel';
+            const token = (await createToken(roomId, cookie)).json.token;
+            const [a, b] = await Promise.all([connect(cookie), connect(cookie)]);
+            sockets.push(a, b);
+            const results = await Promise.all([a, b].map((s) => emit(s, 'createRoom', { room_id: roomId, token })));
+            assert.equal(results.filter((reply) => reply.room_id === roomId).length, 1);
+            assert.equal(results.filter((reply) => reply.error === 'already exists').length, 1);
+            const data = { room_id: roomId, peer_info: peerInfo('Jules') };
+            const first = await emit(a, 'join', data);
+            assert.ok(a._lastOffset, 'a cut immediately after admission can be recovered');
+            assert.equal((await emit(a, 'join', data)).sessionId, first.sessionId);
+            assert.equal(
+                (await emit(b, 'join', { room_id: roomId, peer_info: peerInfo('Alice') })).sessionId,
+                first.sessionId
+            );
+            const transport = await emit(a, 'createWebRtcTransport', {});
+            assert.ok(transport.id, transport.error);
+            a.close();
+            b.close();
+        });
+
         it('refuses createRoom without a token, or with a token for another room', async () => {
             const guest = await connect();
             sockets.push(guest);
