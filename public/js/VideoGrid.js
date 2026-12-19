@@ -22,7 +22,17 @@ function getAspectRatio() {
 function setAspectRatio(i) {
     aspect = i;
     ratio = getAspectRatio();
-    resizeVideoMedia();
+    scheduleVideoResize();
+}
+
+// A batch of arrivals, panel changes and resize events can all affect the same frame.
+let videoResizeFrame = null;
+function scheduleVideoResize() {
+    if (videoResizeFrame !== null) return;
+    videoResizeFrame = requestAnimationFrame(() => {
+        videoResizeFrame = null;
+        resizeVideoMedia();
+    });
 }
 
 function Area(Increment, Count, Width, Height, Margin = 10) {
@@ -43,6 +53,10 @@ function Area(Increment, Count, Width, Height, Margin = 10) {
 }
 
 function resizeVideoMedia() {
+    if (videoResizeFrame !== null) {
+        cancelAnimationFrame(videoResizeFrame);
+        videoResizeFrame = null;
+    }
     if (isHideALLVideosActive) return;
 
     let Margin = 5;
@@ -180,9 +194,9 @@ window.addEventListener(
         resizeVideoMedia();
         let resizeTimeout;
         window.addEventListener('resize', function () {
+            scheduleVideoResize();
             if (resizeTimeout) cancelAnimationFrame(resizeTimeout);
             resizeTimeout = requestAnimationFrame(function () {
-                resizeVideoMedia();
                 resizeChatRoom();
                 resizeTranscriptionRoom();
             });

@@ -330,8 +330,16 @@
     }
 
     function setIcon(btn, cls) {
-        const ic = btn?.querySelector('.tllm-ic');
-        if (ic) ic.innerHTML = icon(cls);
+        const ic = btn.querySelector('.tllm-ic i');
+        if (ic.className !== cls) ic.className = cls;
+    }
+
+    function setText(el, value) {
+        if (el.textContent !== value) el.textContent = value;
+    }
+
+    function setPressed(el, pressed) {
+        if (el.getAttribute('aria-pressed') !== String(pressed)) el.setAttribute('aria-pressed', String(pressed));
     }
 
     T.renderBar = function () {
@@ -344,42 +352,43 @@
         const mic = $('tllmMic');
         mic.classList.toggle('tllm-off', !micOn);
         setIcon(mic, micOn ? 'fas fa-microphone' : 'fas fa-microphone-slash');
-        mic.querySelector('.tllm-lb').textContent = micOn ? 'Micro' : 'Micro coupé';
-        mic.disabled = !isShown('stopAudioButton') && !isShown('startAudioButton');
+        setText(mic.querySelector('.tllm-lb'), micOn ? 'Micro' : 'Micro coupé');
+        mic.toggleAttribute('disabled', !micOn && !isShown('startAudioButton'));
 
         const cam = $('tllmCam');
         cam.classList.toggle('tllm-off', !camOn);
         setIcon(cam, camOn ? 'fas fa-video' : 'fas fa-video-slash');
-        cam.querySelector('.tllm-lb').textContent = camOn ? 'Caméra' : 'Caméra coupée';
-        cam.disabled = !isShown('stopVideoButton') && !isShown('startVideoButton');
+        setText(cam.querySelector('.tllm-lb'), camOn ? 'Caméra' : 'Caméra coupée');
+        cam.toggleAttribute('disabled', !camOn && !isShown('startVideoButton'));
 
+        const writable = canShare();
         const share = $('tllmShare');
-        share.hidden = !canShare() || (!isShown('startScreenButton') && !isShown('stopScreenButton'));
-        document.body.classList.toggle('tllm-cannot-share', !canShare());
-        window.tllmCollab?.setWritable(canShare());
-        share.setAttribute('aria-pressed', String(sharing));
-        share.querySelector('.tllm-lb').textContent = sharing ? 'Arrêter le partage' : "Partager l'écran";
+        share.toggleAttribute('hidden', !writable || (!isShown('startScreenButton') && !sharing));
+        document.body.classList.toggle('tllm-cannot-share', !writable);
+        window.tllmCollab?.setWritable(writable);
+        setPressed(share, sharing);
+        setText(share.querySelector('.tllm-lb'), sharing ? 'Arrêter le partage' : "Partager l'écran");
 
         const handBtn = $('tllmHand');
-        handBtn.hidden = !isShown('raiseHandButton') && !isShown('lowerHandButton');
-        handBtn.setAttribute('aria-pressed', String(hand));
+        handBtn.toggleAttribute('hidden', !isShown('raiseHandButton') && !hand);
+        setPressed(handBtn, hand);
         handBtn.classList.toggle('tllm-hand-on', hand);
-        handBtn.querySelector('.tllm-lb').textContent = hand ? 'Baisser la main' : 'Lever la main';
+        setText(handBtn.querySelector('.tllm-lb'), hand ? 'Baisser la main' : 'Lever la main');
 
-        $('tllmChat').setAttribute('aria-pressed', String(T.panel === 'chat'));
-        $('tllmPeople').setAttribute('aria-pressed', String(T.panel === 'people'));
-        $('tllmPolls').setAttribute('aria-pressed', String(T.panel === 'polls'));
-        $('tllmPolls').hidden = cfg().main?.pollButton === false;
+        setPressed($('tllmChat'), T.panel === 'chat');
+        setPressed($('tllmPeople'), T.panel === 'people');
+        setPressed($('tllmPolls'), T.panel === 'polls');
+        $('tllmPolls').toggleAttribute('hidden', cfg().main?.pollButton === false);
 
         const badge = $('tllmChatBadge');
-        badge.hidden = !T.unread || T.panel === 'chat';
-        badge.textContent = T.unread > 9 ? '9+' : String(T.unread);
-        $('tllmPollBadge').hidden = !T.pollUnseen || T.panel === 'polls';
-        $('tllmPeopleCount').textContent = T.peers.length ? String(T.peers.length) : '';
+        badge.toggleAttribute('hidden', !T.unread || T.panel === 'chat');
+        setText(badge, T.unread > 9 ? '9+' : String(T.unread));
+        $('tllmPollBadge').toggleAttribute('hidden', !T.pollUnseen || T.panel === 'polls');
+        setText($('tllmPeopleCount'), T.peers.length ? String(T.peers.length) : '');
 
         const recording = T.recordingBy.size > 0 || (rc.isRecording && rc.isRecording());
-        $('tllmRec').hidden = !recording;
-        $('tllmTranscribing').hidden = !T.transcribing;
+        $('tllmRec').toggleAttribute('hidden', !recording);
+        $('tllmTranscribing').toggleAttribute('hidden', !T.transcribing);
     };
 
     // Upstream buttons change state through their "hidden" class: follow them
@@ -404,14 +413,17 @@
     }
 
     function tick() {
-        const time = $('sessionTime')?.innerText?.trim();
+        const time = $('sessionTime')?.textContent?.trim();
         if (time && $('tllmTimer')) $('tllmTimer').textContent = time;
     }
 
+    let boardFrame = null;
     T.resizeStage = function () {
-        requestAnimationFrame(() => {
-            if (typeof resizeVideoMedia === 'function') resizeVideoMedia();
-            if (typeof wbIsOpen !== 'undefined' && wbIsOpen && typeof setupWhiteboardCanvasSize === 'function') {
+        scheduleVideoResize();
+        if (boardFrame !== null || typeof wbIsOpen === 'undefined' || !wbIsOpen) return;
+        boardFrame = requestAnimationFrame(() => {
+            boardFrame = null;
+            if (wbIsOpen && typeof setupWhiteboardCanvasSize === 'function') {
                 setupWhiteboardCanvasSize();
             }
         });
@@ -884,52 +896,73 @@
     }
 
     function renderChat() {
-        renderChatList();
         renderChatCompose();
+        renderChatList(true);
     }
 
-    function renderChatList() {
+    function chatMarkup(m) {
+        if (m.sys) return `<p class="tllm-sys">${esc(m.sys)}</p>`;
+        const who = m.mine ? 'Vous' : m.fromName;
+        const tag = m.private
+            ? `<span class="tllm-private-tag">Privé${m.mine ? ' · à ' + esc(m.toName) : ''}</span>`
+            : m.question
+              ? `<span class="tllm-private-tag">Question · dans la salle</span>`
+              : '';
+        return `<div class="tllm-msg${m.private ? ' tllm-private' : ''}">
+            <div class="tllm-msg-meta"><span class="tllm-who">${esc(who)}</span>${tag}<span>${esc(m.time)}</span></div>
+            <div class="tllm-msg-txt">${m.html}</div>
+        </div>`;
+    }
+
+    // Only opening the panel needs the full thread. Incoming messages leave earlier links,
+    // selections and scroll position alone.
+    function renderChatList(full = false) {
         const body = $('tllmPanelBody');
         if (T.panel !== 'chat' || !body) return;
-        const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
-        if (!T.chat.length) {
+        const last = T.chat.at(-1);
+        if (!last) {
             body.innerHTML = `<p class="tllm-empty">Aucun message pour l'instant.<br>Écrivez à tout le monde ou en privé à une personne.</p>`;
             return;
         }
-        body.innerHTML = T.chat
-            .map((m) => {
-                if (m.sys) return `<p class="tllm-sys">${esc(m.sys)}</p>`;
-                const who = m.mine ? 'Vous' : m.fromName;
-                const tag = m.private
-                    ? `<span class="tllm-private-tag">Privé${m.mine ? ' · à ' + esc(m.toName) : ''}</span>`
-                    : m.question
-                      ? `<span class="tllm-private-tag">Question · dans la salle</span>`
-                      : '';
-                return `<div class="tllm-msg${m.private ? ' tllm-private' : ''}">
-                    <div class="tllm-msg-meta"><span class="tllm-who">${esc(who)}</span>${tag}<span>${esc(m.time)}</span></div>
-                    <div class="tllm-msg-txt">${m.html}</div>
-                </div>`;
-            })
-            .join('');
-        body.querySelectorAll('.tllm-msg-txt a').forEach((a) => {
+        const follow = full || last.mine || body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+        const template = document.createElement('template');
+        template.innerHTML = full ? T.chat.map(chatMarkup).join('') : chatMarkup(last);
+        template.content.querySelectorAll('.tllm-msg-txt a').forEach((a) => {
             a.target = '_blank';
             a.rel = 'noopener noreferrer';
         });
-        if (atBottom || T.chat[T.chat.length - 1]?.mine) body.scrollTop = body.scrollHeight;
+        if (full || T.chat.length === 1) body.replaceChildren(template.content);
+        else body.append(template.content);
+        if (follow) body.scrollTop = body.scrollHeight;
     }
 
     function renderChatCompose() {
         const foot = $('tllmPanelFoot');
         const others = T.peers.filter((p) => !p.you);
         if (T.to !== 'all' && !others.some((p) => p.id === T.to)) T.to = 'all';
-        const options = ['<option value="all">Tout le monde</option>']
-            .concat(others.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (privé)</option>`))
-            .join('');
+        const options = () =>
+            ['<option value="all">Tout le monde</option>']
+                .concat(others.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (privé)</option>`))
+                .join('');
+        const select = $('tllmTo');
+        const attach = canShare() && isShown('fileShareExtraButton');
+        if (select && !!$('tllmAttachBtn') === attach) {
+            if (
+                select.options.length !== others.length + 1 ||
+                others.some((p, i) => {
+                    const option = select.options[i + 1];
+                    return option.value !== p.id || option.textContent !== p.name + ' (privé)';
+                })
+            )
+                select.innerHTML = options();
+            if (select.value !== T.to) select.value = T.to;
+            return;
+        }
         const draft = $('tllmChatInput')?.value || '';
         foot.innerHTML = `
-            <div class="tllm-to-row"><label for="tllmTo">À</label><select id="tllmTo">${options}</select></div>
+            <div class="tllm-to-row"><label for="tllmTo">À</label><select id="tllmTo">${options()}</select></div>
             <div class="tllm-compose">
-                ${canShare() && isShown('fileShareExtraButton') ? `<button type="button" class="tllm-icon-btn" id="tllmAttachBtn" aria-label="Envoyer un fichier">${icon('fas fa-paperclip')}</button>` : ''}
+                ${attach ? `<button type="button" class="tllm-icon-btn" id="tllmAttachBtn" aria-label="Envoyer un fichier">${icon('fas fa-paperclip')}</button>` : ''}
                 <textarea id="tllmChatInput" rows="1" placeholder="Écrire un message…" aria-label="Message" maxlength="4000"></textarea>
                 <button type="button" class="tllm-send" id="tllmSendBtn" aria-label="Envoyer">${icon('fas fa-paper-plane')}</button>
             </div>`;
@@ -1002,20 +1035,28 @@
     // ---------------- Participants ----------------
 
     let refreshTimer = null;
+    let announceJoins = false;
+    let refreshSequence = 0;
+    let lastApplied = 0;
     T.refreshPeersSoon = function () {
-        clearTimeout(refreshTimer);
-        refreshTimer = setTimeout(T.refreshPeers, 250);
+        // A continuous stream of microphone changes must not postpone the update forever.
+        if (refreshTimer === null) refreshTimer = setTimeout(T.refreshPeers, 150);
     };
 
     T.refreshPeers = async function () {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
         if (!rc?.socket) return;
+        const request = ++refreshSequence;
+        const announce = announceJoins;
         let room;
         try {
             room = await rc.getRoomInfo();
         } catch {
             return;
         }
-        if (!room?.peers) return;
+        if (!room?.peers || request < lastApplied) return;
+        lastApplied = request;
         const previous = new Map(T.peers.map((p) => [p.id, p]));
         T.sharers = new Set(Array.isArray(room.sharers) ? room.sharers : []);
         const entries = new Map(JSON.parse(room.peers));
@@ -1033,6 +1074,10 @@
             };
         });
         T.maxPeers = Math.max(T.maxPeers, T.peers.length);
+        if (announce) {
+            if (request === refreshSequence && refreshTimer === null) announceJoins = false;
+            T.peers.filter((p) => !previous.has(p.id) && !p.you).forEach((p) => T.sys(`${p.name} a rejoint la visio`));
+        }
         // Remote hand raised: discreet bubble and sound, for presenters only
         T.peers.forEach((p) => {
             const before = previous.get(p.id);
@@ -1041,18 +1086,14 @@
         T.renderBar();
         if (T.panel === 'people') renderPeople();
         if (T.panel === 'chat') renderChatCompose();
-        if (T.panel)
-            $('tllmPanelTitle').textContent =
-                T.panel === 'people' ? `Participants (${T.peers.length})` : $('tllmPanelTitle').textContent;
+        if (T.panel === 'people') setText($('tllmPanelTitle'), `Participants (${T.peers.length})`);
         decorateTiles();
     };
 
     function renderPeople() {
         const body = $('tllmPanelBody');
-        const filter = (T.filter || '').toLowerCase();
-        const list = T.peers.filter((p) => p.name.toLowerCase().includes(filter));
-        const hands = list.filter((p) => p.hand);
-        const rest = list
+        const hands = T.peers.filter((p) => p.hand);
+        const rest = T.peers
             .filter((p) => !p.hand)
             .sort((a, b) => Number(b.you) - Number(a.you) || Number(b.presenter) - Number(a.presenter));
         const row = (p) => `<div class="tllm-prow">
@@ -1066,22 +1107,38 @@
                 </span>
                 ${p.you ? '' : `<button type="button" class="tllm-icon-btn" data-tllm-peer="${esc(p.id)}" aria-label="Options pour ${esc(p.name)}">${icon('fas fa-ellipsis')}</button>`}
             </div>`;
-        const search = $('tllmSearch');
-        const hadFocus = document.activeElement === search;
-        body.innerHTML = `
-            <input class="tllm-search" id="tllmSearch" type="search" placeholder="Rechercher" aria-label="Rechercher un participant" value="${esc(T.filter || '')}">
-            ${hands.length ? `<p class="tllm-section">Main levée (${hands.length})</p>${hands.map(row).join('')}` : ''}
-            <p class="tllm-section">Dans la visio (${rest.length})</p>${rest.map(row).join('')}
-            ${T.audienceCount ? `<p class="tllm-section">Dans la salle, par téléphone (${T.audienceCount})</p><p class="tllm-empty tllm-audience-note">Ils votent, réagissent et posent leurs questions depuis le QR code du mode présentation.</p>` : ''}`;
-        const newSearch = $('tllmSearch');
-        newSearch.oninput = (e) => {
-            T.filter = e.target.value;
-            renderPeople();
-        };
-        if (hadFocus) {
-            newSearch.focus();
-            newSearch.setSelectionRange(newSearch.value.length, newSearch.value.length);
+        if (!$('tllmSearch')) {
+            body.innerHTML = `
+                <input class="tllm-search" id="tllmSearch" type="search" placeholder="Rechercher" aria-label="Rechercher un participant">
+                <div id="tllmPeopleList"></div>`;
+            $('tllmSearch').value = T.filter || '';
         }
+        const list = $('tllmPeopleList');
+        list.innerHTML = `
+            <p class="tllm-section" id="tllmHandsTitle"></p>${hands.map(row).join('')}
+            <p class="tllm-section" id="tllmRestTitle"></p>${rest.map(row).join('')}
+            ${T.audienceCount ? `<p class="tllm-section">Dans la salle, par téléphone (${T.audienceCount})</p><p class="tllm-empty tllm-audience-note">Ils votent, réagissent et posent leurs questions depuis le QR code du mode présentation.</p>` : ''}`;
+        const rows = list.querySelectorAll('.tllm-prow');
+        const names = hands.concat(rest).map((p) => p.name.toLowerCase());
+        const filterPeople = () => {
+            T.filter = $('tllmSearch').value;
+            const filter = T.filter.toLowerCase();
+            let raised = 0,
+                others = 0;
+            names.forEach((name, i) => {
+                const match = name.includes(filter);
+                rows[i].toggleAttribute('hidden', !match);
+                if (match) {
+                    if (i < hands.length) raised++;
+                    else others++;
+                }
+            });
+            $('tllmHandsTitle').toggleAttribute('hidden', !raised);
+            setText($('tllmHandsTitle'), `Main levée (${raised})`);
+            setText($('tllmRestTitle'), `Dans la visio (${others})`);
+        };
+        $('tllmSearch').oninput = filterPeople;
+        filterPeople();
         let foot = `<button type="button" id="tllmCopyLink2">${icon('fas fa-link')} Copier le lien</button>`;
         if (amPresenter() && T.peers.length > 1)
             foot += `<button type="button" id="tllmMuteAll">${icon('fas fa-microphone-slash')} Couper tous les micros</button>`;
@@ -1116,11 +1173,9 @@
 
     // Join / leave / state changes from the server
     function listenToRoom() {
-        const names = () => new Map(T.peers.map((p) => [p.id, p.name]));
-        rc.socket.on('refreshParticipantsCount', async () => {
-            const before = names();
-            await T.refreshPeers();
-            T.peers.filter((p) => !before.has(p.id) && !p.you).forEach((p) => T.sys(`${p.name} a rejoint la visio`));
+        rc.socket.on('refreshParticipantsCount', () => {
+            announceJoins = true;
+            T.refreshPeersSoon();
         });
         rc.socket.on('removeMe', (data) => {
             if (data?.peer_name) T.sys(`${data.peer_name} a quitté la visio`);

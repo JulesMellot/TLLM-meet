@@ -572,7 +572,6 @@ module.exports = {
                 lobbyButton: process.env.SHOW_LOBBY !== 'false',
                 joinLockButton: process.env.SHOW_JOIN_LOCK !== 'false',
                 sendEmailInvitation: process.env.SHOW_EMAIL_INVITE !== 'false',
-                micOptionsButton: process.env.SHOW_MIC_OPTIONS !== 'false',
                 tabNetworkBtn: process.env.SHOW_NETWORK_TAB !== 'false',
                 tabModerator: process.env.SHOW_MODERATOR_TAB !== 'false',
                 tabRecording: process.env.SHOW_RECORDING_TAB !== 'false',
@@ -580,7 +579,6 @@ module.exports = {
                 pushToTalk: process.env.ENABLE_PUSH_TO_TALK !== 'false',
                 keyboardShortcuts: process.env.SHOW_KEYBOARD_SHORTCUTS !== 'false',
                 virtualBackground: process.env.SHOW_VIRTUAL_BACKGROUND !== 'false',
-                customNoiseSuppression: process.env.CUSTOM_NOISE_SUPPRESSION_ENABLED !== 'false',
             },
 
             // Video controls for producer (local user)

@@ -3075,13 +3075,12 @@ class RoomClient {
     handleRNNoiseNotSupported() {
         this.isRNNoiseSupported = false;
 
-        // Uncheck the toggle so localStorage stays consistent
-        if (switchNoiseSuppression) switchNoiseSuppression.checked = false;
+        if (typeof switchNoiseSuppression !== 'undefined') {
+            switchNoiseSuppression.checked = false;
+            elemDisplay('noiseSuppressionButton', false);
+        }
         localStorageSettings.mic_noise_suppression = false;
         lS.setSettings(localStorageSettings);
-
-        // Hide the custom noise suppression toggle in audio settings
-        elemDisplay('noiseSuppressionButton', false);
     }
 
     async getRNNoiseSuppressionStream(stream, processor = this.RNNoiseProcessor) {
@@ -3100,7 +3099,9 @@ class RoomClient {
             }
 
             processor.setNoiseSuppression(localStorageSettings.mic_noise_suppression);
-            switchNoiseSuppression.checked = processor.noiseSuppressionEnabled;
+            if (typeof switchNoiseSuppression !== 'undefined') {
+                switchNoiseSuppression.checked = processor.noiseSuppressionEnabled;
+            }
             processor.onError = (error) => {
                 console.warn('RNNoise processing failed:', error);
                 this.fallbackRNNoiseSuppression(stream, processor, request).catch((err) => {

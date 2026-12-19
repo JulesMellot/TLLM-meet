@@ -24,7 +24,7 @@ const launch = `
     require('./app/src/Server');
 `;
 
-describe('Meeting recovery with live media (browser)', function () {
+describe('Meeting controls and recovery with live media (browser)', function () {
     this.timeout(60000);
     let server, dataDir, browser, host, guest, otherRoom;
     const workers = [];
@@ -35,6 +35,20 @@ describe('Meeting recovery with live media (browser)', function () {
             socket: rc.socket.id,
             transport: rc.producerTransport.id,
         }));
+    async function checkMicrophone() {
+        const mic = await host.evaluate(() => {
+            const track = rc.producers.get(rc.producerLabel.get(RoomClient.mediaType.audio)).track;
+            return {
+                native: track.getSettings().noiseSuppression,
+                custom: !!rc.RNNoiseProcessor,
+                switches: document.querySelectorAll('#switchNoiseSuppression, #deviceMenuNoiseSuppression').length,
+                downloads: performance
+                    .getEntriesByType('resource')
+                    .filter((r) => /rnnoise|NodeProcessor\.js/i.test(r.name)).length,
+            };
+        });
+        assert.deepEqual(mic, { native: true, custom: false, switches: 0, downloads: 0 });
+    }
     async function playing(page, oldTransport) {
         await page.waitForFunction(
             (old) =>
@@ -128,6 +142,8 @@ describe('Meeting recovery with live media (browser)', function () {
         if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
     });
 
+    it('uses the browser microphone filter without loading a second processor', checkMicrophone);
+
     it('survives a second cut while the first resume acknowledgement is outstanding', async () => {
         const before = await identity(guest);
         await guest.evaluate(() => {
@@ -160,6 +176,7 @@ describe('Meeting recovery with live media (browser)', function () {
         const count = workers.length;
         server.send(workers[0]);
         await Promise.all([playing(host, before.transport), playing(guest, remote.transport)]);
+        await checkMicrophone();
         assert.equal(workers.length, count + 1);
         for (const [page, original] of [
             [host, before],
@@ -193,6 +210,124 @@ describe('Meeting recovery with live media (browser)', function () {
         await host.waitForFunction(() => rc.socket.recovered && rc._isConnected && !rc.cutAt);
         assert.deepEqual(await identity(host), before);
         await playing(guest);
+        assert.deepEqual(errors, []);
+    });
+
+    it('keeps chat history, reading position and private drafts intact during updates', async () => {
+        const state = await host.evaluate(async () => {
+            const room = window.tllmRoom;
+            await room.refreshPeers();
+            room.togglePanel('chat');
+            const body = document.getElementById('tllmPanelBody');
+            const input = document.getElementById('tllmChatInput');
+            const to = document.getElementById('tllmTo');
+            const peer = room.peers.find((p) => !p.you);
+            to.value = peer.id;
+            to.dispatchEvent(new Event('change'));
+            input.value = 'brouillon';
+            input.focus();
+            input.setSelectionRange(2, 4);
+            for (let i = 0; i < 50; i++) room.sys('Ligne ' + i);
+            body.scrollTop = 0;
+            const first = body.firstElementChild;
+            room.onMessage({
+                peer_id: peer.id,
+                peer_name: peer.name,
+                to_peer_id: rc.peer_id,
+                peer_msg: '<a href="https://example.org">lien</a>',
+            });
+            await room.refreshPeers();
+            const link = body.querySelector('.tllm-private a');
+            const result = {
+                stable: first === body.firstElementChild && body.scrollTop === 0,
+                draft: document.activeElement === input && input.value === 'brouillon' && input.selectionStart === 2,
+                private: to.isConnected && to.value === peer.id,
+                safe: link?.target === '_blank' && link.rel === 'noopener noreferrer',
+            };
+            room.togglePanel('chat');
+            room.togglePanel('chat');
+            result.reopened = body.querySelectorAll('.tllm-private').length === 1;
+            room.togglePanel('chat');
+            return result;
+        });
+        assert.deepEqual(state, { stable: true, draft: true, private: true, safe: true, reopened: true });
+    });
+
+    it('filters participants in place and batches layout changes into one video resize', async () => {
+        const state = await host.evaluate(async () => {
+            const room = window.tllmRoom;
+            room.togglePanel('people');
+            await room.refreshPeers();
+            const search = document.getElementById('tllmSearch');
+            const rows = [...document.querySelectorAll('.tllm-prow')];
+            search.focus();
+            search.value = 'cAm';
+            search.setSelectionRange(1, 1);
+            search.dispatchEvent(new Event('input'));
+            const result = {
+                stable:
+                    rows.every((row) => row.isConnected) &&
+                    document.activeElement === search &&
+                    search.selectionStart === 1,
+                visible: rows
+                    .filter((row) => row.offsetHeight)
+                    .map((row) => row.querySelector('.tllm-pname').textContent.trim()),
+            };
+            search.value = '';
+            search.dispatchEvent(new Event('input'));
+            result.restored = rows.every((row) => row.offsetHeight);
+            room.togglePanel('people');
+            const resize = resizeVideoMedia;
+            let count = 0;
+            try {
+                resizeVideoMedia = () => {
+                    count++;
+                    resize();
+                };
+                for (let i = 0; i < 20; i++) room.resizeStage();
+                await new Promise(requestAnimationFrame);
+                result.count = count;
+            } finally {
+                resizeVideoMedia = resize;
+            }
+            return result;
+        });
+        assert.deepEqual(state, { stable: true, visible: ['Camille'], restored: true, count: 1 });
+        assert.deepEqual(errors, []);
+    });
+
+    it('coalesces join announcements and ignores an older participant list that arrives late', async () => {
+        const state = await host.evaluate(async () => {
+            const room = window.tllmRoom;
+            const original = rc.getRoomInfo;
+            const before = await original.call(rc);
+            const peers = JSON.parse(before.peers);
+            peers.push(['extra', { peer_name: 'Aline' }]);
+            let finishOld,
+                calls = 0;
+            try {
+                rc.getRoomInfo = () => new Promise((resolve) => (finishOld = resolve));
+                const pending = room.refreshPeers();
+                rc.getRoomInfo = async () => {
+                    calls++;
+                    return { ...before, peers: JSON.stringify(peers) };
+                };
+                for (let i = 0; i < 10; i++)
+                    rc.socket.emitReserved('refreshParticipantsCount', { peer_counts: peers.length });
+                await new Promise((resolve) => setTimeout(resolve, 300));
+                finishOld(before);
+                await pending;
+                return {
+                    calls,
+                    present: room.peers.some((p) => p.id === 'extra'),
+                    notices: room.chat.filter((m) => m.sys === 'Aline a rejoint la visio').length,
+                };
+            } finally {
+                rc.getRoomInfo = original;
+                await room.refreshPeers();
+            }
+        });
+        assert.deepEqual(state, { calls: 1, present: true, notices: 1 });
         assert.deepEqual(errors, []);
     });
 });

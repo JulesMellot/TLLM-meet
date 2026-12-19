@@ -119,12 +119,6 @@
         <script defer src="https://cdn.jsdelivr.net/npm/gifler@0.1.0/gifler.min.js"></script>
         <script defer src="https://cdn.jsdelivr.net/npm/xss@1.0.15/dist/xss.min.js"></script>
 
-        <!-- TLLM*meet: the two noise suppressors (full 3 MB, light 100 KB). Nothing is fetched here:
-             NodeProcessor.js picks one for the connection and reads its versioned URL -->
-        <link id="rnnoiseFull" href="../js/RnnoiseSync.js" />
-        <link id="rnnoiseLight" href="../sfu/RnnoiseLight.js" />
-        <link id="rnnoiseLightWasm" href="../sfu/RnnoiseLight.wasm" />
-
         <script defer src="/socket.io/socket.io.js"></script>
         <script defer src="../sfu/MediasoupClient.js"></script>
         <script defer src="../sfu/TllmCollabLib.js"></script>
@@ -137,7 +131,6 @@
         <script defer src="../js/VideoDrawing.js"></script>
         <script defer src="../js/VideoGrid.js"></script>
         <script defer src="../js/VirtualBackground.js"></script>
-        <script defer src="../js/NodeProcessor.js"></script>
         <script defer src="../js/TllmWarm.js"></script>
         <script defer src="../js/FixWebmDuration.js"></script>
         <script defer src="../js/WakeLock.js"></script>
@@ -1006,29 +999,6 @@
                             <div class="volume-bar"></div>
                             <div class="volume-bar"></div>
                             <div class="volume-bar"></div>
-                        </div>
-                        <br />
-                        <div id="micOptionsButton">
-                            <table class="settingsTable">
-                                <tr id="noiseSuppressionButton">
-                                    <td>
-                                        <div class="title">
-                                            <i class="fas fa-ear-listen"></i>
-                                            <p id="labelNoiseSuppression">Noise Suppression</p>
-                                        </div>
-                                    </td>
-                                    <td>
-                                        <div class="form-check form-switch form-switch-md title">
-                                            <input
-                                                id="switchNoiseSuppression"
-                                                class="form-check-input"
-                                                type="checkbox"
-                                            />
-                                        </div>
-                                    </td>
-                                </tr>
-                            </table>
-                            <hr />
                         </div>
                         <br />
                         <div id="speakerSelectDiv">

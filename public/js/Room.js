@@ -487,11 +487,6 @@ async function initClient() {
             'right'
         );
         setTippy(
-            'switchNoiseSuppression',
-            'If Active, the audio will be processed to reduce background noise, making the voice clearer',
-            'right'
-        );
-        setTippy(
             'switchPushToTalk',
             'If Active, When SpaceBar keydown the microphone will be resumed, on keyup will be paused, like a walkie-talkie',
             'right'
@@ -1359,6 +1354,8 @@ async function whoAreYou() {
         if (serverButtons) {
             // Merge serverButtons into BUTTONS, keeping the existing keys in BUTTONS if they are not present in serverButtons
             BUTTONS = mergeConfig(BUTTONS, serverButtons);
+            // Older servers still advertise RNNoise. This page uses the browser's microphone filter.
+            BUTTONS.settings.customNoiseSuppression = false;
 
             console.log('04 ----> AXIOS ROOM BUTTONS SETTINGS', {
                 serverButtons: serverButtons,
@@ -2122,7 +2119,6 @@ function roomIsReady() {
     BUTTONS.settings.lobbyButton && show(lobbyButton);
     updateJoinLockButtons();
     BUTTONS.settings.sendEmailInvitation && show(sendEmailInvitation);
-    !BUTTONS.settings.customNoiseSuppression && hide(noiseSuppressionButton);
     (BUTTONS.settings.tabNetworkBtn !== undefined ? BUTTONS.settings.tabNetworkBtn : true) && show(tabNetworkBtn);
     if (
         BUTTONS.main.settingsButton &&
@@ -3715,15 +3711,6 @@ function handleSelects() {
         e.target.blur();
     };
 
-    switchNoiseSuppression.onchange = (e) => {
-        const enabled = e.currentTarget.checked;
-        localStorageSettings.mic_noise_suppression = enabled;
-        lS.setSettings(localStorageSettings);
-        if (rc.RNNoiseProcessor) rc.RNNoiseProcessor.setNoiseSuppression(enabled);
-        userLog(enabled ? 'success' : 'info', `Noise suppression ${enabled ? 'enabled' : 'disabled'}`, 'top-end', 1800);
-        e.target.blur();
-    };
-
     switchPushToTalk.onchange = async (e) => {
         const producerExist = rc.producerExist(RoomClient.mediaType.audio);
         const enablePushToTalk = e.currentTarget.checked;
@@ -4646,7 +4633,6 @@ function loadSettingsFromLocalStorage() {
     themeCustom.input.value = themeCustom.color;
 
     switchDominantSpeakerFocus.checked = localStorageSettings.dominant_speaker_focus;
-    switchNoiseSuppression.checked = localStorageSettings.mic_noise_suppression;
 
     setSpeakerVolume(localStorageSettings.speaker_volume !== undefined ? localStorageSettings.speaker_volume : 100);
 
@@ -5829,17 +5815,13 @@ function setupQuickDeviceSwitchDropdowns() {
         appendSelectOptions(audioMenu, microphoneSelect, 'No microphones found', buildAudioMenu, audioMeterEntries);
         if (audioMeterManager.active) audioMeterManager.start(audioMeterEntries);
 
-        const showNoiseSuppression = BUTTONS.settings.customNoiseSuppression && rc.isRNNoiseSupported;
         const showPushToTalk = BUTTONS.settings.pushToTalk;
         const showDominantSpeakerFocus = rc.dominantSpeaker;
 
-        if (showNoiseSuppression || showPushToTalk || showDominantSpeakerFocus) {
+        if (showPushToTalk || showDominantSpeakerFocus) {
             appendMenuDivider(audioMenu);
             appendMenuHeader(audioMenu, 'fas fa-ear-listen', 'Microphone Controls');
 
-            if (showNoiseSuppression) {
-                appendMenuToggle(audioMenu, 'deviceMenuNoiseSuppression', 'Noise cancellation', switchNoiseSuppression);
-            }
             if (showPushToTalk) {
                 appendMenuToggle(audioMenu, 'deviceMenuPushToTalk', 'Push to talk', switchPushToTalk);
             }
@@ -5971,7 +5953,6 @@ function setupQuickDeviceSwitchDropdowns() {
     if (microphoneSelect) microphoneSelect.addEventListener('change', rebuildAudioMenu);
     if (speakerSelect) speakerSelect.addEventListener('change', rebuildAudioMenu);
     [
-        [switchNoiseSuppression, 'deviceMenuNoiseSuppression'],
         [switchPushToTalk, 'deviceMenuPushToTalk'],
         [switchDominantSpeakerFocus, 'deviceMenuDominantSpeakerFocus'],
     ].forEach(([settingsSwitch, menuSwitchId]) => {
@@ -8564,7 +8545,7 @@ function handleAspectRatio() {
     if (visibleTileCount > 1) {
         adaptAspectRatio(visibleTileCount);
     } else {
-        resizeVideoMedia();
+        scheduleVideoResize();
     }
 }
 

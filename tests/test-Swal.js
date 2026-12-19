@@ -174,54 +174,16 @@ describe('toast hover timers with native translation', () => {
         dom.window.localStorageSettings = {};
         dom.window.lS = { setSettings() {} };
         dom.window.rc = client;
-        for (const name of ['switchNoiseSuppression', 'switchDominantSpeakerFocus']) {
-            const checkbox = dom.window.document.createElement('input');
-            checkbox.type = 'checkbox';
-            dom.window.document.body.appendChild(checkbox);
-            dom.window[name] = checkbox;
-        }
+        const checkbox = dom.window.document.createElement('input');
+        checkbox.type = 'checkbox';
+        dom.window.document.body.appendChild(checkbox);
+        dom.window.switchDominantSpeakerFocus = checkbox;
         const source = readScript('Room.js');
         const start = source.indexOf('    switchDominantSpeakerFocus.onchange =');
         const end = source.indexOf('    switchPushToTalk.onchange =', start);
         assert.ok(start >= 0 && end > start);
         dom.window.eval(source.slice(start, end));
     }
-
-    it('shows noise suppression feedback before the microphone processor exists', () => {
-        initializeMicrophoneSwitches();
-        const checkbox = dom.window.switchNoiseSuppression;
-        client.userLog('info', 'Previous notice');
-        checkbox.checked = true;
-        checkbox.dispatchEvent(new dom.window.Event('change'));
-        assert.equal(options.title, 'Noise suppression enabled');
-        assert.equal(options.timer, 1800);
-        assert.equal(options.timerProgressBar, false);
-        assert.equal(dom.window.localStorageSettings.mic_noise_suppression, true);
-        checkbox.checked = false;
-        checkbox.dispatchEvent(new dom.window.Event('change'));
-        assert.equal(options.title, 'Noise suppression disabled');
-        assert.equal(shown.length, 3);
-        assert.equal(dom.window.localStorageSettings.mic_noise_suppression, false);
-    });
-
-    it('updates the active noise processor without replacing the settings handler', () => {
-        initializeMicrophoneSwitches();
-        dom.window.eval(`${readScript('NodeProcessor.js')}\nwindow.RNNoiseProcessor = RNNoiseProcessor;`);
-        const handler = dom.window.switchNoiseSuppression.onchange;
-        const label = dom.window.document.createElement('span');
-        label.id = 'labelNoiseSuppression';
-        dom.window.switchNoiseSuppression.id = 'switchNoiseSuppression';
-        dom.window.document.body.appendChild(label);
-        const processor = Object.create(dom.window.RNNoiseProcessor.prototype);
-        processor.initializeUI();
-        processor.uiManager = { updateStatus() {}, updateUI() {} };
-        client.RNNoiseProcessor = processor;
-        assert.equal(dom.window.switchNoiseSuppression.onchange, handler);
-        dom.window.switchNoiseSuppression.checked = true;
-        dom.window.switchNoiseSuppression.dispatchEvent(new dom.window.Event('change'));
-        assert.equal(processor.noiseSuppressionEnabled, true);
-        assert.equal(options.timer, 1800);
-    });
 
     it('shows Speaker Focus ON/OFF feedback immediately and saves the preference', () => {
         initializeMicrophoneSwitches();

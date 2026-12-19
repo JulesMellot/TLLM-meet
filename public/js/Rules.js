@@ -51,7 +51,6 @@ let BUTTONS = {
         lobbyButton: true, // presenter
         joinLockButton: true, // presenter
         sendEmailInvitation: true, // presenter
-        micOptionsButton: true,
         tabNetworkBtn: true,
         tabModerator: true, // presenter
         tabRecording: true,
@@ -59,7 +58,7 @@ let BUTTONS = {
         pushToTalk: true,
         keyboardShortcuts: true,
         virtualBackground: true,
-        customNoiseSuppression: true, // use RNNoise else WebRTC built-in
+        customNoiseSuppression: false, // WebRTC built-in
     },
     producerVideo: {
         videoPictureInPicture: true,
@@ -254,7 +253,6 @@ function handleRules(isPresenter, roomSetup = true) {
     BUTTONS.settings.lobbyButton ? show(lobbyButton) : hide(lobbyButton);
     updateJoinLockButtons();
     BUTTONS.settings.sendEmailInvitation ? show(sendEmailInvitation) : hide(sendEmailInvitation);
-    BUTTONS.settings.micOptionsButton ? show(micOptionsButton) : hide(micOptionsButton);
     BUTTONS.settings.tabModerator ? show(tabModeratorBtn) : hide(tabModeratorBtn);
     if (BUTTONS.settings.host_only_recording) {
         show(recordingActionButton);

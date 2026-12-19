@@ -741,6 +741,9 @@ body.tllm-room .Camera .user-hand {
     padding: 6px;
     border-radius: var(--tllm-radius-sm);
 }
+.tllm-prow[hidden] {
+    display: none;
+}
 .tllm-prow:hover {
     background: var(--tllm-surface-2);
 }
